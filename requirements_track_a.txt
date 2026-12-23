@@ -1,0 +1,7 @@
+numpy<2
+pandas
+opencv-python
+scikit-image
+scikit-learn
+joblib
+kagglehub

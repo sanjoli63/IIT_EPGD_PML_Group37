@@ -1,0 +1,16 @@
+# Local credentials and environment files
+.env
+*.env
+kaggle.json
+access_token
+
+# Python-generated files
+__pycache__/
+*.py[cod]
+
+# Trained models and generated predictions/reports
+*.joblib
+*.partial.csv
+track_a_predictions.csv
+validation_*.csv
+classical_experiment_results.csv
