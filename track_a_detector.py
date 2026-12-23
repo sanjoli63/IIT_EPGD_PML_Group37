@@ -11,6 +11,7 @@ The loader accepts a HaGRID-style JSON mapping image names to records containing
 from __future__ import annotations
 
 import argparse
+import hashlib
 import random
 from pathlib import Path
 from typing import Any
@@ -23,12 +24,19 @@ from skimage.feature import hog, local_binary_pattern
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import LinearSVC
+from sklearn.ensemble import ExtraTreesRegressor
 
 WINDOW = 64
 DETECTION_SHAPES = ((64, 64), (96, 64), (64, 96))
 STRIDE = 16
 PYRAMID_SCALE = 1.25
 MARGIN = 0.10
+MODEL_SCHEMA = 2
+FEATURE_CONFIGS = {
+    "hog": {"window": 64, "orientations": 9, "pixels_per_cell": 8, "cells_per_block": 2},
+    "rich": {"window": 64, "orientations": 9, "pixels_per_cell": 8, "cells_per_block": 2,
+             "lbp": "uniform-8-1", "colour_histograms": "hsv-ycrcb-16", "edge_histogram": 9},
+}
 DEFAULT_DATA_ROOT = Path.home() / ".cache" / "kagglehub" / "competitions" / "e-pgd-pml-fall-2026_a" / "track_a_data"
 
 
@@ -151,7 +159,21 @@ def collect_hard_negative_features(model: LinearSVC, image: np.ndarray, truth: t
     return [item[1] for item in hard[:limit]]
 
 
-def train(args: argparse.Namespace, records: list[dict[str, Any]] | None = None) -> tuple[LinearSVC, list[dict[str, Any]]]:
+def model_config(args: argparse.Namespace) -> dict[str, Any]:
+    return {"schema": MODEL_SCHEMA, "feature_mode": args.feature_mode,
+            "feature_config": FEATURE_CONFIGS[args.feature_mode], "C": args.C,
+            "negative_ratio": args.negatives_per_image, "seed": args.seed,
+            "max_train_images": args.max_train_images, "hard_negative_images": args.hard_negative_images,
+            "hard_negatives_per_image": args.hard_negatives_per_image}
+
+
+def cache_path(path: str, config: dict[str, Any]) -> Path:
+    digest = hashlib.sha256(repr(sorted(config.items())).encode()).hexdigest()[:12]
+    target = Path(path)
+    return target.with_name(f"{target.stem}_{config['feature_mode']}_{digest}{target.suffix}")
+
+
+def train(args: argparse.Namespace, records: list[dict[str, Any]] | None = None) -> tuple[Any, list[dict[str, Any]]]:
     records = records if records is not None else read_annotations(Path(args.annotations))
     rng = random.Random(args.seed)
     features, labels = [], []
@@ -184,7 +206,7 @@ def train(args: argparse.Namespace, records: list[dict[str, Any]] | None = None)
             labels.extend([0] * len(hard_features))
             model.fit(np.asarray(features), labels)
             print(f"Hard-negative mining added {len(hard_features)} difficult background windows", flush=True)
-    joblib.dump({"model": model, "feature_mode": args.feature_mode}, args.model)
+    joblib.dump({"schema": MODEL_SCHEMA, "config": model_config(args), "model": model}, args.model)
     return model, records
 
 
@@ -331,31 +353,38 @@ def run(args: argparse.Namespace) -> None:
         random.Random(args.seed).shuffle(train_records)
         if args.max_validation_images:
             records = records[:args.max_validation_images]
-        validation_model = str(Path(args.model).with_name(Path(args.model).stem + "_validation.joblib"))
+        validation_config = model_config(args)
+        validation_config["validation_fraction"] = args.validation_fraction
+        validation_config["split_seed"] = args.seed
+        validation_path = cache_path(args.model, validation_config)
+        validation_model = str(Path(validation_path).with_name(Path(validation_path).stem + "_validation.joblib"))
         validation_args = argparse.Namespace(**vars(args))
         validation_args.model = validation_model
         if args.reuse_validation_model and Path(validation_model).exists():
             saved = joblib.load(validation_model)
-            if isinstance(saved, dict) and "model" in saved:
-                model = saved["model"]
-                feature_mode = saved.get("feature_mode", feature_mode)
-            else:
-                model = saved
+            if not isinstance(saved, dict) or saved.get("schema") != MODEL_SCHEMA:
+                raise ValueError("Legacy validation model has no compatible config metadata; retrain without --reuse-validation-model.")
+            if saved.get("config") != model_config(validation_args):
+                raise ValueError("Saved validation model configuration does not match requested settings; use a fresh model path or retrain.")
+            model = saved["model"]
             print(f"Reusing validation model: {validation_model}")
         else:
             model = train(validation_args, train_records)[0]
         prediction_image_dir = Path(args.images)
         print(f"Validation split: {len(train_records)} training images, {len(records)} validation images, {len(validation_users)} held-out users")
     else:
-        if Path(args.model).exists():
-            saved = joblib.load(args.model)
-            if isinstance(saved, dict) and "model" in saved:
-                model = saved["model"]
-                feature_mode = saved.get("feature_mode", feature_mode)
-            else:
-                model = saved
-        else:
+        config = model_config(args)
+        selected_path = cache_path(args.model, config)
+        if args.reuse_model and selected_path.exists():
+            saved = joblib.load(selected_path)
+            if not isinstance(saved, dict) or saved.get("schema") != MODEL_SCHEMA or saved.get("config") != config:
+                raise ValueError("Cached model metadata is missing or incompatible; remove the cache or train a fresh model.")
+            model = saved["model"]
+        elif args.train_final:
+            args.model = str(selected_path)
             model = train(args)[0]
+        else:
+            raise FileNotFoundError(f"No compatible trained model at {selected_path}. Run with --train-final first.")
         records = None
         prediction_image_dir = None
 
@@ -459,6 +488,8 @@ def main() -> None:
     p.add_argument("--validation-fraction", type=float, default=0.2, help="Fraction of people reserved for validation")
     p.add_argument("--max-validation-images", type=int, default=1000, help="Maximum validation images (0 means all)")
     p.add_argument("--reuse-validation-model", action="store_true", help="Reuse the saved validation model and skip retraining")
+    p.add_argument("--reuse-model", action="store_true", help="Load only a model whose saved feature/training configuration exactly matches")
+    p.add_argument("--train-final", action="store_true", help="Train and save a configuration-keyed final model before inference")
     p.add_argument("--checkpoint-every", type=int, default=50, help="Save prediction checkpoints after this many images")
     p.add_argument("--C", type=float, default=0.01)
     p.add_argument("--seed", type=int, default=42)

@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 from IPython.display import display
 from skimage.feature import hog
+from skimage.feature import local_binary_pattern
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import LinearSVC
@@ -24,7 +25,6 @@ np.random.seed(SEED)
 
 KAGGLE_INPUT = Path("/kaggle/input")
 KAGGLE_WORKING = Path("/kaggle/working")
-MODEL_PATH = KAGGLE_WORKING / "track_a_hog_model.joblib"
 SUBMISSION_PATH = KAGGLE_WORKING / "submission.csv"
 CHECKPOINT_PATH = KAGGLE_WORKING / "submission.partial.csv"
 
@@ -35,6 +35,8 @@ MARGIN = 0.10
 MAX_TRAIN_IMAGES = 10000    # Set to 0 to use all labelled images.
 NEGATIVES_PER_IMAGE = 5
 CHECKPOINT_EVERY = 50
+FEATURE_MODE = "rich"       # "hog" or "rich"
+MODEL_SCHEMA = 2
 
 # %%
 # Locate the attached competition data under /kaggle/input.
@@ -93,10 +95,25 @@ def crop_with_margin(image, box):
     return image[y1:y2, x1:x2]
 
 
-def hog_feature(crop):
+def feature_vector(crop, mode):
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     gray = cv2.resize(gray, (WINDOW, WINDOW), interpolation=cv2.INTER_AREA)
-    return hog(gray, orientations=9, pixels_per_cell=(8, 8), cells_per_block=(2, 2), block_norm="L2-Hys")
+    h = hog(gray, orientations=9, pixels_per_cell=(8, 8), cells_per_block=(2, 2), block_norm="L2-Hys")
+    if mode == "hog":
+        return h
+    lbp = local_binary_pattern(gray, 8, 1, method="uniform")
+    lbp_hist, _ = np.histogram(lbp, bins=np.arange(0, 11), range=(0, 10), density=True)
+    hsv = cv2.cvtColor(cv2.resize(crop, (WINDOW, WINDOW)), cv2.COLOR_BGR2HSV)
+    ycc = cv2.cvtColor(cv2.resize(crop, (WINDOW, WINDOW)), cv2.COLOR_BGR2YCrCb)
+    colour = []
+    for channel, high in [(hsv[:,:,0],180),(hsv[:,:,1],256),(hsv[:,:,2],256),(ycc[:,:,0],256),(ycc[:,:,1],256),(ycc[:,:,2],256)]:
+        hist, _ = np.histogram(channel, bins=16, range=(0,high), density=True)
+        colour.extend(hist)
+    gx, gy = cv2.Sobel(gray,cv2.CV_32F,1,0), cv2.Sobel(gray,cv2.CV_32F,0,1)
+    mag, angle = cv2.cartToPolar(gx,gy)
+    edge, _ = np.histogram(angle,bins=9,range=(0,2*np.pi),weights=mag)
+    edge = edge / max(edge.sum(), 1e-6)
+    return np.concatenate([h, lbp_hist, np.asarray(colour), edge, [mag.mean(), mag.std()]])
 
 
 def random_negative(image, truth, rng):
@@ -124,20 +141,24 @@ for index, row in enumerate(records, start=1):
     if image is None:
         continue
     truth = normalized_to_xyxy(row, image.shape[1], image.shape[0])
-    features.append(hog_feature(crop_with_margin(image, truth)))
+    features.append(feature_vector(crop_with_margin(image, truth), FEATURE_MODE))
     labels.append(1)
     for _ in range(NEGATIVES_PER_IMAGE):
-        features.append(hog_feature(random_negative(image, truth, rng)))
+        features.append(feature_vector(random_negative(image, truth, rng), FEATURE_MODE))
         labels.append(0)
     if index % 500 == 0:
         print(f"Prepared {index}/{len(records)} training images")
 
+MODEL_CONFIG = {"schema": MODEL_SCHEMA, "feature_mode": FEATURE_MODE, "window": WINDOW,
+                "hog": [9, 8, 2], "seed": SEED, "max_train_images": MAX_TRAIN_IMAGES,
+                "negative_ratio": NEGATIVES_PER_IMAGE}
+MODEL_PATH = KAGGLE_WORKING / f"track_a_{FEATURE_MODE}_model.joblib"
 model = make_pipeline(
     StandardScaler(),
     LinearSVC(C=0.01, class_weight="balanced", max_iter=5000, random_state=SEED),
 )
 model.fit(np.asarray(features), labels)
-joblib.dump(model, MODEL_PATH)
+joblib.dump({"schema": MODEL_SCHEMA, "config": MODEL_CONFIG, "model": model}, MODEL_PATH)
 print("Training complete:", MODEL_PATH)
 
 # %%
@@ -162,7 +183,7 @@ def detect_hand(image):
         for y in range(0, height - WINDOW + 1, STRIDE):
             for x in range(0, width - WINDOW + 1, STRIDE):
                 boxes.append((x, y, x + WINDOW, y + WINDOW))
-                batch.append(hog_feature(resized[y:y + WINDOW, x:x + WINDOW]))
+                batch.append(feature_vector(resized[y:y + WINDOW, x:x + WINDOW], FEATURE_MODE))
         scores = model.decision_function(np.asarray(batch))
         for box, score in zip(boxes, scores):
             if score > 0:

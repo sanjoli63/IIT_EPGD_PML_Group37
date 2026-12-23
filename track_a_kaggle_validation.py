@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from IPython.display import display
 from skimage.feature import hog
+from skimage.feature import local_binary_pattern
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import LinearSVC
@@ -21,6 +22,8 @@ WINDOW = 64
 STRIDE = 32
 PYRAMID_SCALE = 1.25
 MARGIN = 0.10
+FEATURE_MODE = "rich"
+MODEL_SCHEMA = 2
 
 INPUT = Path("/kaggle/input")
 WORKING = Path("/kaggle/working")
@@ -78,10 +81,25 @@ def crop_margin(image, box):
     return image[max(0, int(y1-MARGIN*h)):min(image.shape[0], int(y2+MARGIN*h)),
                  max(0, int(x1-MARGIN*w)):min(image.shape[1], int(x2+MARGIN*w))]
 
-def feat(crop):
+def feat(crop, mode=FEATURE_MODE):
     gray = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (WINDOW, WINDOW))
-    return hog(gray, orientations=9, pixels_per_cell=(8, 8),
-               cells_per_block=(2, 2), block_norm="L2-Hys")
+    h = hog(gray, orientations=9, pixels_per_cell=(8, 8), cells_per_block=(2, 2), block_norm="L2-Hys")
+    if mode == "hog":
+        return h
+    lbp = local_binary_pattern(gray, 8, 1, method="uniform")
+    lbp_hist, _ = np.histogram(lbp, bins=np.arange(0, 11), range=(0, 10), density=True)
+    colour = cv2.resize(crop, (WINDOW, WINDOW))
+    hsv = cv2.cvtColor(colour, cv2.COLOR_BGR2HSV)
+    ycc = cv2.cvtColor(colour, cv2.COLOR_BGR2YCrCb)
+    hist_features = []
+    for channel, high in [(hsv[:,:,0],180),(hsv[:,:,1],256),(hsv[:,:,2],256),(ycc[:,:,0],256),(ycc[:,:,1],256),(ycc[:,:,2],256)]:
+        hist, _ = np.histogram(channel, bins=16, range=(0,high), density=True)
+        hist_features.extend(hist)
+    gx, gy = cv2.Sobel(gray,cv2.CV_32F,1,0), cv2.Sobel(gray,cv2.CV_32F,0,1)
+    mag, angle = cv2.cartToPolar(gx,gy)
+    edge, _ = np.histogram(angle,bins=9,range=(0,2*np.pi),weights=mag)
+    edge = edge / max(edge.sum(), 1e-6)
+    return np.concatenate([h, lbp_hist, np.asarray(hist_features), edge, [mag.mean(), mag.std()]])
 
 def random_negative(image, truth, rng):
     h, w = image.shape[:2]
@@ -112,7 +130,15 @@ for index, row in enumerate(train_table.itertuples(index=False), 1):
 model = make_pipeline(StandardScaler(), LinearSVC(C=0.01, class_weight="balanced",
                                                   max_iter=5000, random_state=SEED))
 model.fit(np.asarray(X), y)
-print("Training complete")
+SPLIT_IDS = sorted(val_users)
+MODEL_CONFIG = {"schema": MODEL_SCHEMA, "feature_mode": FEATURE_MODE, "window": WINDOW,
+                "hog": [9, 8, 2], "seed": SEED, "validation_fraction": VALIDATION_FRACTION,
+                "validation_users_sha256": __import__("hashlib").sha256("|".join(SPLIT_IDS).encode()).hexdigest(),
+                "max_train_images": MAX_TRAIN_IMAGES, "negative_ratio": 5}
+VALIDATION_MODEL_PATH = WORKING / f"track_a_validation_{FEATURE_MODE}_model.joblib"
+import joblib
+joblib.dump({"schema": MODEL_SCHEMA, "config": MODEL_CONFIG, "model": model}, VALIDATION_MODEL_PATH)
+print("Training complete; saved config-bound model:", VALIDATION_MODEL_PATH)
 
 # %%
 def nms(detections, threshold=0.3):
