@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import random
 from pathlib import Path
 from typing import Any
@@ -27,11 +28,12 @@ from sklearn.svm import LinearSVC
 from sklearn.ensemble import ExtraTreesRegressor
 
 WINDOW = 64
-DETECTION_SHAPES = ((64, 64), (96, 64), (64, 96))
-STRIDE = 16
+DETECTION_SHAPES = ((48, 48), (64, 64), (80, 80), (96, 96), (128, 128),
+                    (64, 96), (96, 64), (80, 112), (112, 80), (48, 80), (80, 48))
+STRIDE = 64
 PYRAMID_SCALE = 1.25
 MARGIN = 0.10
-MODEL_SCHEMA = 2
+MODEL_SCHEMA = 4
 FEATURE_CONFIGS = {
     "hog": {"window": 64, "orientations": 9, "pixels_per_cell": 8, "cells_per_block": 2},
     "rich": {"window": 64, "orientations": 9, "pixels_per_cell": 8, "cells_per_block": 2,
@@ -126,16 +128,24 @@ def iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
     return inter / max(1e-12, area_a + area_b - inter)
 
 
-def random_negative(image: np.ndarray, truth: tuple[int, int, int, int], rng: random.Random) -> np.ndarray:
+def truth_coverage(candidate: tuple[int, int, int, int], truth: tuple[int, int, int, int]) -> float:
+    x1, y1 = max(candidate[0], truth[0]), max(candidate[1], truth[1])
+    x2, y2 = min(candidate[2], truth[2]), min(candidate[3], truth[3])
+    intersection = max(0, x2-x1) * max(0, y2-y1)
+    truth_area = max(1, truth[2]-truth[0]) * max(1, truth[3]-truth[1])
+    return intersection / truth_area
+
+
+def random_negative(image: np.ndarray, truth: tuple[int, int, int, int], rng: random.Random) -> np.ndarray | None:
     h, w = image.shape[:2]
     for _ in range(100):
         side = rng.randint(max(32, WINDOW // 2), max(WINDOW, min(h, w)))
         x = rng.randint(0, max(0, w - side))
         y = rng.randint(0, max(0, h - side))
         box = (x, y, x + side, y + side)
-        if iou(box, truth) < 0.1:
+        if iou(box, truth) < 0.1 and truth_coverage(box, truth) < 0.05:
             return image[y:y + side, x:x + side]
-    return image[0:min(h, WINDOW), 0:min(w, WINDOW)]
+    return None
 
 
 def collect_hard_negative_features(model: LinearSVC, image: np.ndarray, truth: tuple[int, int, int, int], limit: int = 5, feature_mode: str = "hog") -> list[np.ndarray]:
@@ -149,7 +159,7 @@ def collect_hard_negative_features(model: LinearSVC, image: np.ndarray, truth: t
         for y in range(0, max(0, small.shape[0] - box_height + 1), 32):
             for x in range(0, max(0, small.shape[1] - box_width + 1), 32):
                 box = (x, y, x + box_width, y + box_height)
-                if iou(box, small_truth) < 0.1:
+                if iou(box, small_truth) < 0.1 and truth_coverage(box, small_truth) < 0.05:
                     candidates.append((feature(small[y:y + box_height, x:x + box_width], feature_mode), box))
     if not candidates:
         return []
@@ -160,11 +170,21 @@ def collect_hard_negative_features(model: LinearSVC, image: np.ndarray, truth: t
 
 
 def model_config(args: argparse.Namespace) -> dict[str, Any]:
-    return {"schema": MODEL_SCHEMA, "feature_mode": args.feature_mode,
-            "feature_config": FEATURE_CONFIGS[args.feature_mode], "C": args.C,
+    return {"schema": MODEL_SCHEMA, "architecture": "hog-linear-svm-quality-ranker-box-regression-v2",
+            "feature_mode": args.feature_mode,
+            "feature_config": FEATURE_CONFIGS[args.feature_mode],
+            "detection_shapes": DETECTION_SHAPES, "window": WINDOW, "margin": MARGIN,
+            "regressor_config": {"kind": "ExtraTreesRegressor", "n_estimators": 40,
+                                 "min_samples_leaf": 3, "max_features": 0.8},
+            "ranker_config": {"kind": "ExtraTreesRegressor", "n_estimators": 40,
+                              "min_samples_leaf": 5, "max_features": 0.35,
+                              "proposal_top_k": args.ranking_candidates},
+            "C": args.C,
             "negative_ratio": args.negatives_per_image, "seed": args.seed,
             "max_train_images": args.max_train_images, "hard_negative_images": args.hard_negative_images,
-            "hard_negatives_per_image": args.hard_negatives_per_image}
+            "hard_negatives_per_image": args.hard_negatives_per_image,
+            "regression_samples_per_image": args.regression_samples_per_image,
+            "stride": args.stride, "pyramid_scale": args.pyramid_scale}
 
 
 def cache_path(path: str, config: dict[str, Any]) -> Path:
@@ -176,16 +196,47 @@ def cache_path(path: str, config: dict[str, Any]) -> Path:
 def train(args: argparse.Namespace, records: list[dict[str, Any]] | None = None) -> tuple[Any, list[dict[str, Any]]]:
     records = records if records is not None else read_annotations(Path(args.annotations))
     rng = random.Random(args.seed)
+    records = list(records)
+    rng.shuffle(records)
     features, labels = [], []
+    regression_features, regression_targets = [], []
+    quality_features, quality_targets = [], []
     for rec in records[: args.max_train_images or None]:
         img = cv2.imread(str(image_path(Path(args.images), rec["name"])))
         if img is None or not rec["bboxes"]:
             continue
         truth = to_xyxy(rec["bboxes"][0], img.shape[1], img.shape[0])
         positive = crop_with_margin(img, truth)
-        features.append(feature(positive, args.feature_mode)); labels.append(1)
+        positive_vector = feature(positive, args.feature_mode)
+        features.append(positive_vector); labels.append(1)
+        quality_features.append(positive_vector); quality_targets.append(0.69)
+        tx1, ty1, tx2, ty2 = truth
+        tw, th = tx2 - tx1, ty2 - ty1
+        tcx, tcy = (tx1 + tx2) / 2, (ty1 + ty2) / 2
+        for _ in range(args.regression_samples_per_image):
+            # Keep jitter in the range of plausible detector proposals; extreme
+            # off-target samples teach an unstable mean correction.
+            pw = max(24, int(tw * rng.uniform(.78, 1.28)))
+            ph = max(24, int(th * rng.uniform(.78, 1.28)))
+            pcx, pcy = tcx + rng.uniform(-.22, .22) * tw, tcy + rng.uniform(-.22, .22) * th
+            px1, py1 = max(0, int(pcx-pw/2)), max(0, int(pcy-ph/2))
+            px2, py2 = min(img.shape[1], int(pcx+pw/2)), min(img.shape[0], int(pcy+ph/2))
+            pw, ph = px2-px1, py2-py1
+            if pw < 16 or ph < 16:
+                continue
+            pcx, pcy = (px1+px2)/2, (py1+py2)/2
+            proposal_vector = feature(img[py1:py2, px1:px2], args.feature_mode)
+            regression_features.append(proposal_vector)
+            regression_targets.append([(tcx-pcx)/pw, (tcy-pcy)/ph, np.log(tw/pw), np.log(th/ph)])
+            if _ < 4:
+                quality_features.append(proposal_vector)
+                quality_targets.append(iou((px1, py1, px2, py2), truth))
         for _ in range(args.negatives_per_image):
-            features.append(feature(random_negative(img, truth, rng), args.feature_mode)); labels.append(0)
+            negative = random_negative(img, truth, rng)
+            if negative is not None:
+                negative_vector = feature(negative, args.feature_mode)
+                features.append(negative_vector); labels.append(0)
+                quality_features.append(negative_vector); quality_targets.append(0.0)
     if not features:
         raise RuntimeError("No training images found. Check --images and --annotations.")
     model = make_pipeline(
@@ -193,6 +244,14 @@ def train(args: argparse.Namespace, records: list[dict[str, Any]] | None = None)
         LinearSVC(C=args.C, class_weight="balanced", max_iter=5000, random_state=args.seed),
     )
     model.fit(np.asarray(features), labels)
+    if regression_features:
+        model.box_regressor = ExtraTreesRegressor(n_estimators=40, min_samples_leaf=3,
+                                                  max_features=.8, n_jobs=-1,
+                                                  random_state=args.seed)
+        model.box_regressor.fit(np.asarray(regression_features), np.asarray(regression_targets))
+        print(f"Box regressor trained on {len(regression_features)} jittered proposals", flush=True)
+    else:
+        model.box_regressor = None
     if args.hard_negative_images > 0:
         hard_features = []
         for rec in records[:args.hard_negative_images]:
@@ -204,9 +263,18 @@ def train(args: argparse.Namespace, records: list[dict[str, Any]] | None = None)
         if hard_features:
             features.extend(hard_features)
             labels.extend([0] * len(hard_features))
+            quality_features.extend(hard_features)
+            quality_targets.extend([0.0] * len(hard_features))
             model.fit(np.asarray(features), labels)
             print(f"Hard-negative mining added {len(hard_features)} difficult background windows", flush=True)
-    joblib.dump({"schema": MODEL_SCHEMA, "config": model_config(args), "model": model}, args.model)
+    model.quality_regressor = ExtraTreesRegressor(n_estimators=40, min_samples_leaf=5,
+                                                   max_features=.35, n_jobs=-1,
+                                                   random_state=args.seed)
+    model.quality_regressor.fit(np.asarray(quality_features), np.asarray(quality_targets))
+    print(f"Proposal-quality ranker trained on {len(quality_features)} proposals", flush=True)
+    joblib.dump({"schema": MODEL_SCHEMA, "config": model_config(args), "model": model,
+                 "regressor": model.box_regressor,
+                 "quality_regressor": model.quality_regressor}, args.model)
     return model, records
 
 
@@ -300,6 +368,24 @@ def refine_box(model: LinearSVC, image: np.ndarray, box: tuple[int, int, int, in
     return best_box
 
 
+def regress_candidates(regressor: Any, image: np.ndarray, detections: list[tuple[tuple[int,int,int,int],float]], feature_mode: str, top_k: int = 20):
+    if regressor is None or not detections:
+        return detections
+    ranked = sorted(detections, key=lambda item: item[1], reverse=True)[:top_k]
+    vectors = [feature(image[y1:y2, x1:x2], feature_mode) for (x1,y1,x2,y2),_ in ranked]
+    corrections = regressor.predict(np.asarray(vectors))
+    result = []
+    for ((x1,y1,x2,y2),score),(dx,dy,dw,dh) in zip(ranked, corrections):
+        w,h=x2-x1,y2-y1
+        cx=(x1+x2)/2+float(np.clip(dx,-.6,.6))*w
+        cy=(y1+y2)/2+float(np.clip(dy,-.6,.6))*h
+        nw=w*float(np.exp(np.clip(dw,-.7,.7))); nh=h*float(np.exp(np.clip(dh,-.7,.7)))
+        bx1=max(0,int(cx-nw/2)); by1=max(0,int(cy-nh/2))
+        bx2=min(image.shape[1],int(cx+nw/2)); by2=min(image.shape[0],int(cy+nh/2))
+        if bx2>bx1 and by2>by1: result.append(((bx1,by1,bx2,by2),score))
+    return result or ranked
+
+
 def detect(
     model: LinearSVC,
     image: np.ndarray,
@@ -310,13 +396,19 @@ def detect(
     stride: int = STRIDE,
     pyramid_scale: float = PYRAMID_SCALE,
     refine: bool = True,
+    regressor: Any = None,
+    quality_regressor: Any = None,
+    ranking_candidates: int = 100,
+    use_quality_ranking: bool = True,
 ) -> tuple[int, int, int, int] | None:
     detections = []
+    fallback_detection = None
+    candidate_pool: list[tuple[tuple[int, int, int, int], float]] = []
     scale = 1.0
     while include_sliding:
         resized = cv2.resize(image, None, fx=1 / scale, fy=1 / scale, interpolation=cv2.INTER_AREA) if scale != 1 else image
         h, w = resized.shape[:2]
-        if h < WINDOW or w < WINDOW:
+        if h < min(min(shape) for shape in DETECTION_SHAPES) or w < min(min(shape) for shape in DETECTION_SHAPES):
             break
         batch, boxes = [], []
         for box_width, box_height in DETECTION_SHAPES:
@@ -327,12 +419,40 @@ def detect(
                     boxes.append((x, y, x + box_width, y + box_height))
                     batch.append(feature(resized[y:y + box_height, x:x + box_width], feature_mode))
         scores = model.decision_function(np.asarray(batch))
+        scale_x = image.shape[1] / w
+        scale_y = image.shape[0] / h
+        best_index = int(np.argmax(scores))
+        best_local = boxes[best_index]
+        candidate = (int(best_local[0]*scale_x), int(best_local[1]*scale_y),
+                     int(best_local[2]*scale_x), int(best_local[3]*scale_y))
+        if fallback_detection is None or float(scores[best_index]) > fallback_detection[1]:
+            fallback_detection = (candidate, float(scores[best_index]))
+        top_indices = np.argsort(scores)[-max(1, ranking_candidates):]
+        for index in top_indices:
+            box = boxes[int(index)]
+            candidate_pool.append(((int(box[0]*scale_x), int(box[1]*scale_y),
+                                    int(box[2]*scale_x), int(box[3]*scale_y)), float(scores[index])))
         for box, score in zip(boxes, scores):
             if score > 0:
-                detections.append(((int(box[0] * scale), int(box[1] * scale), int(box[2] * scale), int(box[3] * scale)), float(score)))
+                detections.append(((int(box[0] * scale_x), int(box[1] * scale_y), int(box[2] * scale_x), int(box[3] * scale_y)), float(score)))
         scale *= pyramid_scale
     if proposal_method != "none":
-        detections.extend(colour_proposals(model, image, proposal_method, use_morphology, feature_mode))
+        colour = colour_proposals(model, image, proposal_method, use_morphology, feature_mode)
+        detections.extend(colour)
+        candidate_pool.extend(colour)
+    if not detections and fallback_detection is not None:
+        detections.append(fallback_detection)
+    if use_quality_ranking and quality_regressor is not None and candidate_pool:
+        unique = {}
+        for box, score in candidate_pool:
+            unique[box] = max(score, unique.get(box, -np.inf))
+        top = sorted(((box, score) for box, score in unique.items()),
+                     key=lambda item: item[1], reverse=True)[:max(1, ranking_candidates)]
+        vectors = [feature(image[y1:y2, x1:x2], feature_mode) for (x1,y1,x2,y2), _ in top]
+        predicted_quality = quality_regressor.predict(np.asarray(vectors))
+        selected_index = max(range(len(top)), key=lambda index: (float(predicted_quality[index]), top[index][1]))
+        detections = [top[selected_index]]
+    detections = regress_candidates(regressor, image, detections, feature_mode)
     kept = nms(detections)
     if not kept:
         return None
@@ -350,7 +470,9 @@ def run(args: argparse.Namespace) -> None:
         validation_users = set(users[:validation_user_count])
         train_records = [record for record in all_records if str(record["user_id"]) not in validation_users]
         records = [record for record in all_records if str(record["user_id"]) in validation_users]
-        random.Random(args.seed).shuffle(train_records)
+        split_rng = random.Random(args.seed + 1)
+        split_rng.shuffle(train_records)
+        split_rng.shuffle(records)
         if args.max_validation_images:
             records = records[:args.max_validation_images]
         validation_config = model_config(args)
@@ -367,6 +489,8 @@ def run(args: argparse.Namespace) -> None:
             if saved.get("config") != model_config(validation_args):
                 raise ValueError("Saved validation model configuration does not match requested settings; use a fresh model path or retrain.")
             model = saved["model"]
+            model.box_regressor = saved.get("regressor")
+            model.quality_regressor = saved.get("quality_regressor")
             print(f"Reusing validation model: {validation_model}")
         else:
             model = train(validation_args, train_records)[0]
@@ -380,6 +504,8 @@ def run(args: argparse.Namespace) -> None:
             if not isinstance(saved, dict) or saved.get("schema") != MODEL_SCHEMA or saved.get("config") != config:
                 raise ValueError("Cached model metadata is missing or incompatible; remove the cache or train a fresh model.")
             model = saved["model"]
+            model.box_regressor = saved.get("regressor")
+            model.quality_regressor = saved.get("quality_regressor")
         elif args.train_final:
             args.model = str(selected_path)
             model = train(args)[0]
@@ -399,20 +525,38 @@ def run(args: argparse.Namespace) -> None:
         prediction_image_dir = Path(args.images)
     rows, scores = [], []
     processed_ids = set()
+    checkpoint_meta = Path(str(partial_output) + ".meta.json")
+    checkpoint_signature = None
+    if is_test_prediction:
+        signature_payload = {"config": model_config(args),
+                             "test_ids": sorted(Path(rec["name"]).stem for rec in records)}
+        checkpoint_signature = hashlib.sha256(json.dumps(signature_payload, sort_keys=True).encode()).hexdigest()
     if is_test_prediction and partial_output.exists():
+        if not checkpoint_meta.exists():
+            raise ValueError(f"Checkpoint has no configuration metadata: {partial_output}. Remove the stale checkpoint before restarting.")
+        metadata = json.loads(checkpoint_meta.read_text(encoding="utf-8"))
+        if metadata.get("signature") != checkpoint_signature:
+            raise ValueError(f"Checkpoint does not match the current model/test configuration: {partial_output}. Remove it before restarting.")
         checkpoint = pd.read_csv(partial_output)
         if "id" in checkpoint.columns:
+            if checkpoint["id"].astype(str).duplicated().any():
+                raise ValueError(f"Checkpoint {partial_output} contains duplicate IDs; remove it before resuming.")
             rows = checkpoint.to_dict("records")
             processed_ids = set(checkpoint["id"].astype(str))
+            known_ids = {Path(rec["name"]).stem for rec in records}
+            if not processed_ids.issubset(known_ids):
+                raise ValueError(f"Checkpoint {partial_output} contains IDs not in the current test set.")
             print(f"Resuming from checkpoint: {len(rows)}/{len(records)} images already processed", flush=True)
 
     processed_count = len(processed_ids)
+    skipped_images = []
     for rec in records:
         record_id = Path(rec["name"]).stem
         if record_id in processed_ids:
             continue
         img = cv2.imread(str(image_path(prediction_image_dir, rec["name"])))
         if img is None:
+            skipped_images.append(record_id)
             continue
         box = detect(
             model,
@@ -423,11 +567,15 @@ def run(args: argparse.Namespace) -> None:
             feature_mode=feature_mode,
             stride=args.stride,
             pyramid_scale=args.pyramid_scale,
-            refine=not args.no_refinement,
+            refine=args.refinement and not args.no_refinement,
+            regressor=None if args.no_box_regression else getattr(model, "box_regressor", None),
+            quality_regressor=getattr(model, "quality_regressor", None),
+            ranking_candidates=args.ranking_candidates,
+            use_quality_ranking=not args.no_quality_ranking,
         )
         if box is None:
             box = (0, 0, 0, 0)
-        elif args.box_shrink < 1.0:
+        elif args.box_shrink < 1.0 and (args.no_box_regression or getattr(model, "box_regressor", None) is None):
             box = tighten_box(box, args.box_shrink)
         height, width = img.shape[:2]
         rows.append({
@@ -442,13 +590,29 @@ def run(args: argparse.Namespace) -> None:
         if rec["bboxes"] and box[2] > box[0]:
             truth = to_xyxy(rec["bboxes"][0], img.shape[1], img.shape[0])
             scores.append(iou(box, truth))
+        if processed_count % min(args.checkpoint_every, 10) == 0 or processed_count == len(records):
+            print(f"Evaluated {processed_count}/{len(records)} images", flush=True)
         if processed_count % args.checkpoint_every == 0:
             pd.DataFrame(rows).to_csv(partial_output, index=False)
+            checkpoint_meta.write_text(json.dumps({"signature": checkpoint_signature}, sort_keys=True), encoding="utf-8")
             print(f"Processed {processed_count}/{len(records)} images; checkpoint saved", flush=True)
     pd.DataFrame(rows).to_csv(args.output, index=False)
     if partial_output.exists():
         partial_output.unlink()
+    if checkpoint_meta.exists():
+        checkpoint_meta.unlink()
     print(f"Wrote {len(rows)} predictions to {args.output}")
+    if skipped_images:
+        print(f"WARNING: skipped {len(skipped_images)} unreadable images; first IDs: {skipped_images[:10]}", flush=True)
+    if validation_mode and skipped_images:
+        raise RuntimeError(f"Validation incomplete: {len(skipped_images)} images were unreadable")
+    if is_test_prediction and len(rows) != len(records):
+        raise RuntimeError(f"Test prediction incomplete: wrote {len(rows)} of {len(records)} images")
+    if is_test_prediction:
+        output_ids = [str(row["id"]) for row in rows]
+        expected_ids = {Path(rec["name"]).stem for rec in records}
+        if len(output_ids) != len(set(output_ids)) or set(output_ids) != expected_ids:
+            raise RuntimeError("Test output IDs do not exactly match test images")
     if scores:
         print(f"Mean IoU: {np.mean(scores):.4f}; IoU >= 0.50: {np.mean(np.asarray(scores) >= .5):.2%}; IoU >= 0.75: {np.mean(np.asarray(scores) >= .75):.2%}")
 
@@ -479,11 +643,16 @@ def main() -> None:
     p.add_argument("--feature-mode", choices=("hog", "rich"), default="rich", help="Feature representation used for training and inference")
     p.add_argument("--no-morphology", action="store_true", help="Disable opening/closing after thresholding")
     p.add_argument("--no-sliding-window", action="store_true", help="Use only colour/contour proposals")
-    p.add_argument("--hard-negative-images", type=int, default=250, help="Images used for hard-negative mining; 0 disables it")
+    p.add_argument("--hard-negative-images", type=int, default=0, help="Images used for hard-negative mining; disabled by default because the held-out pilot regressed")
     p.add_argument("--hard-negatives-per-image", type=int, default=5, help="Maximum mined negatives per image")
-    p.add_argument("--stride", type=int, default=16, help="Sliding-window stride in resized pyramid images")
+    p.add_argument("--regression-samples-per-image", type=int, default=8, help="Jittered proposals per positive used to train box regression")
+    p.add_argument("--no-box-regression", action="store_true", help="Disable box regression for an ablation run")
+    p.add_argument("--ranking-candidates", type=int, default=100, help="SVM preselection count passed to the learned quality ranker")
+    p.add_argument("--no-quality-ranking", action="store_true", help="Use the original highest-SVM-score selection for an ablation run")
+    p.add_argument("--stride", type=int, default=64, help="Sliding-window stride in resized pyramid images; use 32 for denser/slow inference")
     p.add_argument("--pyramid-scale", type=float, default=1.25, help="Image-pyramid scale factor")
-    p.add_argument("--no-refinement", action="store_true", help="Skip expensive local box refinement")
+    p.add_argument("--refinement", action="store_true", help="Run slower local HOG box refinement after ranking/regression")
+    p.add_argument("--no-refinement", action="store_true", help="Compatibility flag; refinement is disabled by default")
     p.add_argument("--validation", action="store_true", help="Evaluate on held-out people from train.csv instead of Kaggle test images")
     p.add_argument("--validation-fraction", type=float, default=0.2, help="Fraction of people reserved for validation")
     p.add_argument("--max-validation-images", type=int, default=1000, help="Maximum validation images (0 means all)")

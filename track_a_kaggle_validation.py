@@ -13,17 +13,22 @@ from skimage.feature import local_binary_pattern
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import LinearSVC
+from sklearn.ensemble import ExtraTreesRegressor
 
 SEED = 42
 VALIDATION_FRACTION = 0.20
 MAX_TRAIN_IMAGES = 10000
 MAX_VALIDATION_IMAGES = 500
 WINDOW = 64
-STRIDE = 32
+STRIDE = 64
 PYRAMID_SCALE = 1.25
 MARGIN = 0.10
 FEATURE_MODE = "rich"
-MODEL_SCHEMA = 2
+MODEL_SCHEMA = 4
+DETECTION_SHAPES = ((48, 48), (64, 64), (80, 80), (96, 96), (128, 128),
+                    (64, 96), (96, 64), (80, 112), (112, 80), (48, 80), (80, 48))
+REGRESSION_SAMPLES_PER_IMAGE = 8
+RANKING_CANDIDATES = 100
 
 INPUT = Path("/kaggle/input")
 WORKING = Path("/kaggle/working")
@@ -47,6 +52,7 @@ n_val_users = max(1, int(len(users) * VALIDATION_FRACTION))
 val_users = set(users[:n_val_users])
 train_table = table[~table.user_id.astype(str).isin(val_users)].sample(frac=1, random_state=SEED)
 val_table = table[table.user_id.astype(str).isin(val_users)]
+val_table = val_table.sample(frac=1, random_state=SEED + 1)
 if MAX_TRAIN_IMAGES:
     train_table = train_table.head(MAX_TRAIN_IMAGES)
 if MAX_VALIDATION_IMAGES:
@@ -107,37 +113,82 @@ def random_negative(image, truth, rng):
         side = rng.randint(WINDOW, max(WINDOW, min(h, w)))
         x, y = rng.randint(0, max(0, w-side)), rng.randint(0, max(0, h-side))
         candidate = (x, y, x+side, y+side)
-        if iou(candidate, truth) < 0.1:
+        x_overlap = max(0, min(candidate[2], truth[2]) - max(candidate[0], truth[0]))
+        y_overlap = max(0, min(candidate[3], truth[3]) - max(candidate[1], truth[1]))
+        truth_area = max(1, (truth[2]-truth[0]) * (truth[3]-truth[1]))
+        if iou(candidate, truth) < 0.1 and x_overlap*y_overlap/truth_area < 0.05:
             return image[y:y+side, x:x+side]
-    return image[:WINDOW, :WINDOW]
+    return None
 
 # %%
 rng = random.Random(SEED)
-X, y = [], []
+X, y, regression_features, regression_targets = [], [], [], []
+quality_features, quality_targets = [], []
 for index, row in enumerate(train_table.itertuples(index=False), 1):
     image = cv2.imread(str(image_path(row.image_id)))
     if image is None:
         continue
     truth = box_from_row(row, image.shape[1], image.shape[0])
-    X.append(feat(crop_margin(image, truth)))
+    positive_vector = feat(crop_margin(image, truth))
+    X.append(positive_vector)
     y.append(1)
+    quality_features.append(positive_vector)
+    quality_targets.append(.69)
+    x1, y1, x2, y2 = truth
+    tw, th = x2-x1, y2-y1
+    tcx, tcy = (x1+x2)/2, (y1+y2)/2
+    for _ in range(REGRESSION_SAMPLES_PER_IMAGE):
+        pw, ph = max(24, int(tw * rng.uniform(.78, 1.28))), max(24, int(th * rng.uniform(.78, 1.28)))
+        pcx, pcy = tcx + rng.uniform(-.22, .22)*tw, tcy + rng.uniform(-.22, .22)*th
+        px1, py1 = max(0, int(pcx-pw/2)), max(0, int(pcy-ph/2))
+        px2, py2 = min(image.shape[1], int(pcx+pw/2)), min(image.shape[0], int(pcy+ph/2))
+        pw, ph = px2-px1, py2-py1
+        if pw >= 16 and ph >= 16:
+            pcx, pcy = (px1+px2)/2, (py1+py2)/2
+            proposal_vector = feat(image[py1:py2, px1:px2])
+            regression_features.append(proposal_vector)
+            regression_targets.append([(tcx-pcx)/pw, (tcy-pcy)/ph, np.log(tw/pw), np.log(th/ph)])
+            if _ < 4:
+                quality_features.append(proposal_vector)
+                quality_targets.append(iou((px1,py1,px2,py2), truth))
     for _ in range(5):
-        X.append(feat(random_negative(image, truth, rng)))
-        y.append(0)
+        negative = random_negative(image, truth, rng)
+        if negative is not None:
+            negative_vector = feat(negative)
+            X.append(negative_vector)
+            y.append(0)
+            quality_features.append(negative_vector)
+            quality_targets.append(0.0)
     if index % 500 == 0:
         print(f"Prepared {index}/{len(train_table)}")
 
 model = make_pipeline(StandardScaler(), LinearSVC(C=0.01, class_weight="balanced",
                                                   max_iter=5000, random_state=SEED))
 model.fit(np.asarray(X), y)
+box_regressor = ExtraTreesRegressor(n_estimators=40, min_samples_leaf=3, max_features=.8,
+                                    n_jobs=-1, random_state=SEED)
+box_regressor.fit(np.asarray(regression_features), np.asarray(regression_targets))
+quality_regressor = ExtraTreesRegressor(n_estimators=40, min_samples_leaf=5, max_features=.35,
+                                        n_jobs=-1, random_state=SEED)
+quality_regressor.fit(np.asarray(quality_features), np.asarray(quality_targets))
 SPLIT_IDS = sorted(val_users)
 MODEL_CONFIG = {"schema": MODEL_SCHEMA, "feature_mode": FEATURE_MODE, "window": WINDOW,
                 "hog": [9, 8, 2], "seed": SEED, "validation_fraction": VALIDATION_FRACTION,
                 "validation_users_sha256": __import__("hashlib").sha256("|".join(SPLIT_IDS).encode()).hexdigest(),
-                "max_train_images": MAX_TRAIN_IMAGES, "negative_ratio": 5}
+                "max_train_images": MAX_TRAIN_IMAGES, "negative_ratio": 5,
+                "stride": STRIDE, "pyramid_scale": PYRAMID_SCALE,
+                "architecture": "hog-linear-svm-quality-ranker-box-regression-v2",
+                "detection_shapes": DETECTION_SHAPES,
+                "regression_samples_per_image": REGRESSION_SAMPLES_PER_IMAGE,
+                "regressor_config": {"kind": "ExtraTreesRegressor", "n_estimators": 40,
+                                     "min_samples_leaf": 3, "max_features": .8},
+                "ranker_config": {"kind": "ExtraTreesRegressor", "n_estimators": 40,
+                                  "min_samples_leaf": 5, "max_features": .35,
+                                  "proposal_top_k": RANKING_CANDIDATES}}
 VALIDATION_MODEL_PATH = WORKING / f"track_a_validation_{FEATURE_MODE}_model.joblib"
 import joblib
-joblib.dump({"schema": MODEL_SCHEMA, "config": MODEL_CONFIG, "model": model}, VALIDATION_MODEL_PATH)
+joblib.dump({"schema": MODEL_SCHEMA, "config": MODEL_CONFIG, "model": model,
+             "regressor": box_regressor, "quality_regressor": quality_regressor}, VALIDATION_MODEL_PATH)
 print("Training complete; saved config-bound model:", VALIDATION_MODEL_PATH)
 
 # %%
@@ -151,27 +202,69 @@ def nms(detections, threshold=0.3):
 
 def detect(image):
     detections, scale = [], 1.0
+    fallback = None
+    candidate_pool = []
     while True:
         resized = image if scale == 1 else cv2.resize(image, None, fx=1/scale, fy=1/scale)
         h, w = resized.shape[:2]
-        if h < WINDOW or w < WINDOW:
+        if h < min(min(shape) for shape in DETECTION_SHAPES) or w < min(min(shape) for shape in DETECTION_SHAPES):
             break
         batch, boxes = [], []
-        for yy in range(0, h-WINDOW+1, STRIDE):
-            for xx in range(0, w-WINDOW+1, STRIDE):
-                boxes.append((xx, yy, xx+WINDOW, yy+WINDOW))
-                batch.append(feat(resized[yy:yy+WINDOW, xx:xx+WINDOW]))
+        for bw, bh in DETECTION_SHAPES:
+            if w < bw or h < bh:
+                continue
+            for yy in range(0, h-bh+1, STRIDE):
+                for xx in range(0, w-bw+1, STRIDE):
+                    boxes.append((xx, yy, xx+bw, yy+bh))
+                    batch.append(feat(resized[yy:yy+bh, xx:xx+bw]))
+        if not batch:
+            scale *= PYRAMID_SCALE
+            continue
         scores = model.decision_function(np.asarray(batch))
+        sx, sy = image.shape[1]/w, image.shape[0]/h
+        best_index = int(np.argmax(scores))
+        bx, by, ex, ey = boxes[best_index]
+        best = (int(bx*sx), int(by*sy), int(ex*sx), int(ey*sy))
+        if fallback is None or float(scores[best_index]) > fallback[1]:
+            fallback = (best, float(scores[best_index]))
+        for candidate_index in np.argsort(scores)[-RANKING_CANDIDATES:]:
+            bx, by, ex, ey = boxes[int(candidate_index)]
+            candidate_pool.append(((int(bx*sx), int(by*sy), int(ex*sx), int(ey*sy)), float(scores[candidate_index])))
         for box, score in zip(boxes, scores):
             if score > 0:
-                detections.append((tuple(int(v*scale) for v in box), float(score)))
+                detections.append(((int(box[0]*sx), int(box[1]*sy),
+                                    int(box[2]*sx), int(box[3]*sy)), float(score)))
         scale *= PYRAMID_SCALE
+    if not detections and fallback is not None:
+        detections = [fallback]
+    unique_candidates = {}
+    for box, score in candidate_pool:
+        unique_candidates[box] = max(score, unique_candidates.get(box, -np.inf))
+    ranked_pool = sorted(unique_candidates.items(), key=lambda item: item[1], reverse=True)[:RANKING_CANDIDATES]
+    if ranked_pool:
+        vectors = [feat(image[y1:y2, x1:x2]) for (x1,y1,x2,y2), _ in ranked_pool]
+        qualities = quality_regressor.predict(np.asarray(vectors))
+        selected = max(range(len(ranked_pool)), key=lambda i: (float(qualities[i]), ranked_pool[i][1]))
+        detections = [ranked_pool[selected]]
+    ranked = sorted(detections, key=lambda item: item[1], reverse=True)[:30]
+    if ranked:
+        vectors = [feat(image[y1:y2, x1:x2]) for (x1,y1,x2,y2), _ in ranked]
+        corrections = box_regressor.predict(np.asarray(vectors))
+        regressed = []
+        for ((x1,y1,x2,y2), score), (dx,dy,dw,dh) in zip(ranked, corrections):
+            bw,bh=x2-x1,y2-y1
+            cx,cy=(x1+x2)/2+np.clip(dx,-.6,.6)*bw,(y1+y2)/2+np.clip(dy,-.6,.6)*bh
+            rw,rh=bw*np.exp(np.clip(dw,-.7,.7)),bh*np.exp(np.clip(dh,-.7,.7))
+            bx1,by1=max(0,int(cx-rw/2)),max(0,int(cy-rh/2))
+            bx2,by2=min(image.shape[1],int(cx+rw/2)),min(image.shape[0],int(cy+rh/2))
+            if bx2>bx1 and by2>by1: regressed.append(((bx1,by1,bx2,by2),score))
+        detections = regressed or ranked
     kept = nms(detections)
     if not kept:
         return (0, 0, 0, 0)
     x1, y1, x2, y2 = kept[0][0]
     cx, cy = (x1+x2)/2, (y1+y2)/2
-    w, h = (x2-x1)/1.2, (y2-y1)/1.2
+    w, h = x2-x1, y2-y1
     return (max(0, int(cx-w/2)), max(0, int(cy-h/2)),
             min(image.shape[1], int(cx+w/2)), min(image.shape[0], int(cy+h/2)))
 
@@ -180,7 +273,7 @@ results = []
 for index, row in enumerate(val_table.itertuples(index=False), 1):
     image = cv2.imread(str(image_path(row.image_id)))
     if image is None:
-        continue
+        raise RuntimeError(f"Unreadable validation image: {row.image_id}")
     truth = box_from_row(row, image.shape[1], image.shape[0])
     prediction = detect(image)
     score = iou(prediction, truth)
@@ -195,6 +288,8 @@ for index, row in enumerate(val_table.itertuples(index=False), 1):
         print(f"Evaluated {index}/{len(val_table)}")
 
 result = pd.DataFrame(results).sort_values("iou")
+if len(result) != len(val_table) or result.id.astype(str).duplicated().any():
+    raise RuntimeError(f"Incomplete/duplicate validation predictions: {len(result)} of {len(val_table)}")
 result.to_csv(WORKING / "validation_predictions.csv", index=False)
 scores = result.iou.to_numpy()
 print(f"Mean IoU: {scores.mean():.4f}")
