@@ -17,18 +17,19 @@ from sklearn.ensemble import ExtraTreesRegressor
 
 SEED = 42
 VALIDATION_FRACTION = 0.20
-MAX_TRAIN_IMAGES = 10000
+MAX_TRAIN_IMAGES = 5000
 MAX_VALIDATION_IMAGES = 500
 WINDOW = 64
-STRIDE = 64
+STRIDE = 80
 PYRAMID_SCALE = 1.25
 MARGIN = 0.10
 FEATURE_MODE = "rich"
 MODEL_SCHEMA = 4
 DETECTION_SHAPES = ((48, 48), (64, 64), (80, 80), (96, 96), (128, 128),
                     (64, 96), (96, 64), (80, 112), (112, 80), (48, 80), (80, 48))
-REGRESSION_SAMPLES_PER_IMAGE = 8
+REGRESSION_SAMPLES_PER_IMAGE = 4
 RANKING_CANDIDATES = 100
+QUALITY_HARD_NEGATIVE_IMAGES = 0
 
 INPUT = Path("/kaggle/input")
 WORKING = Path("/kaggle/working")
@@ -120,6 +121,30 @@ def random_negative(image, truth, rng):
             return image[y:y+side, x:x+side]
     return None
 
+
+def mine_ranker_negatives(model, image, truth, limit=5):
+    scale = min(1.0, 640 / max(image.shape[:2]))
+    small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else image
+    sh, sw = small.shape[:2]
+    sx, sy = image.shape[1]/sw, image.shape[0]/sh
+    tx1, ty1, tx2, ty2 = int(truth[0]/sx), int(truth[1]/sy), int(truth[2]/sx), int(truth[3]/sy)
+    hard=[]
+    for bw,bh in DETECTION_SHAPES:
+        if sw<bw or sh<bh: continue
+        boxes,vectors=[],[]
+        for yy in range(0,sh-bh+1,STRIDE):
+            for xx in range(0,sw-bw+1,STRIDE):
+                box=(xx,yy,xx+bw,yy+bh)
+                ix=max(0,min(box[2],tx2)-max(box[0],tx1)); iy=max(0,min(box[3],ty2)-max(box[1],ty1))
+                inter=ix*iy; gt_area=max(1,(tx2-tx1)*(ty2-ty1)); union=bw*bh+gt_area-inter
+                if inter/max(union,1)>=.1 or inter/gt_area>=.05: continue
+                boxes.append(box); vectors.append(feat(small[yy:yy+bh,xx:xx+bw]))
+        if boxes:
+            scores=model.decision_function(np.asarray(vectors))
+            hard.extend((float(score),vec) for score,vec in zip(scores,vectors) if score>0)
+    hard.sort(key=lambda item:item[0],reverse=True)
+    return [item[1] for item in hard[:limit]]
+
 # %%
 rng = random.Random(SEED)
 X, y, regression_features, regression_targets = [], [], [], []
@@ -170,6 +195,16 @@ box_regressor = ExtraTreesRegressor(n_estimators=40, min_samples_leaf=3, max_fea
 box_regressor.fit(np.asarray(regression_features), np.asarray(regression_targets))
 quality_regressor = ExtraTreesRegressor(n_estimators=40, min_samples_leaf=5, max_features=.35,
                                         n_jobs=-1, random_state=SEED)
+quality_hard_features=[]
+for row in train_table.head(QUALITY_HARD_NEGATIVE_IMAGES).itertuples(index=False):
+    image=cv2.imread(str(image_path(row.image_id)))
+    if image is not None:
+        truth=box_from_row(row,image.shape[1],image.shape[0])
+        quality_hard_features.extend(mine_ranker_negatives(model,image,truth,limit=5))
+if quality_hard_features:
+    quality_features.extend(quality_hard_features)
+    quality_targets.extend([0.0]*len(quality_hard_features))
+    print("Mined ranker-only hard negatives:",len(quality_hard_features))
 quality_regressor.fit(np.asarray(quality_features), np.asarray(quality_targets))
 SPLIT_IDS = sorted(val_users)
 MODEL_CONFIG = {"schema": MODEL_SCHEMA, "feature_mode": FEATURE_MODE, "window": WINDOW,
@@ -184,7 +219,8 @@ MODEL_CONFIG = {"schema": MODEL_SCHEMA, "feature_mode": FEATURE_MODE, "window": 
                                      "min_samples_leaf": 3, "max_features": .8},
                 "ranker_config": {"kind": "ExtraTreesRegressor", "n_estimators": 40,
                                   "min_samples_leaf": 5, "max_features": .35,
-                                  "proposal_top_k": RANKING_CANDIDATES}}
+                                  "proposal_top_k": RANKING_CANDIDATES,
+                                  "quality_hard_negative_images": QUALITY_HARD_NEGATIVE_IMAGES}}
 VALIDATION_MODEL_PATH = WORKING / f"track_a_validation_{FEATURE_MODE}_model.joblib"
 import joblib
 joblib.dump({"schema": MODEL_SCHEMA, "config": MODEL_CONFIG, "model": model,

@@ -30,7 +30,7 @@ from sklearn.ensemble import ExtraTreesRegressor
 WINDOW = 64
 DETECTION_SHAPES = ((48, 48), (64, 64), (80, 80), (96, 96), (128, 128),
                     (64, 96), (96, 64), (80, 112), (112, 80), (48, 80), (80, 48))
-STRIDE = 64
+STRIDE = 80
 PYRAMID_SCALE = 1.25
 MARGIN = 0.10
 MODEL_SCHEMA = 4
@@ -184,6 +184,7 @@ def model_config(args: argparse.Namespace) -> dict[str, Any]:
             "max_train_images": args.max_train_images, "hard_negative_images": args.hard_negative_images,
             "hard_negatives_per_image": args.hard_negatives_per_image,
             "regression_samples_per_image": args.regression_samples_per_image,
+            "quality_hard_negative_images": args.quality_hard_negative_images,
             "stride": args.stride, "pyramid_scale": args.pyramid_scale}
 
 
@@ -267,6 +268,19 @@ def train(args: argparse.Namespace, records: list[dict[str, Any]] | None = None)
             quality_targets.extend([0.0] * len(hard_features))
             model.fit(np.asarray(features), labels)
             print(f"Hard-negative mining added {len(hard_features)} difficult background windows", flush=True)
+    quality_hard_features = []
+    if args.quality_hard_negative_images > 0:
+        for rec in records[:args.quality_hard_negative_images]:
+            img = cv2.imread(str(image_path(Path(args.images), rec["name"])))
+            if img is None or not rec["bboxes"]:
+                continue
+            truth = to_xyxy(rec["bboxes"][0], img.shape[1], img.shape[0])
+            quality_hard_features.extend(collect_hard_negative_features(
+                model, img, truth, args.hard_negatives_per_image, args.feature_mode))
+        if quality_hard_features:
+            quality_features.extend(quality_hard_features)
+            quality_targets.extend([0.0] * len(quality_hard_features))
+            print(f"Quality ranker added {len(quality_hard_features)} mined background/person proposals", flush=True)
     model.quality_regressor = ExtraTreesRegressor(n_estimators=40, min_samples_leaf=5,
                                                    max_features=.35, n_jobs=-1,
                                                    random_state=args.seed)
@@ -637,7 +651,7 @@ def main() -> None:
     p.add_argument("--model", default="track_a_hog_linearsvc_v2.joblib", help="Model path; changing this forces a fresh model when desired")
     p.add_argument("--output", default="track_a_predictions.csv")
     p.add_argument("--negatives-per-image", type=int, default=10)
-    p.add_argument("--max-train-images", type=int, default=10000, help="Number of training images; 0 uses all available images")
+    p.add_argument("--max-train-images", type=int, default=5000, help="Number of training images; 0 uses all available images")
     p.add_argument("--box-shrink", type=float, default=0.833, help="Shrink detected crop to undo the 10%% training margin")
     p.add_argument("--proposal-method", choices=("none", "hsv", "ycrcb", "combined"), default="none", help="Colour-space contour proposal method")
     p.add_argument("--feature-mode", choices=("hog", "rich"), default="rich", help="Feature representation used for training and inference")
@@ -645,11 +659,12 @@ def main() -> None:
     p.add_argument("--no-sliding-window", action="store_true", help="Use only colour/contour proposals")
     p.add_argument("--hard-negative-images", type=int, default=0, help="Images used for hard-negative mining; disabled by default because the held-out pilot regressed")
     p.add_argument("--hard-negatives-per-image", type=int, default=5, help="Maximum mined negatives per image")
+    p.add_argument("--quality-hard-negative-images", type=int, default=0, help="Mine high-scoring background proposals as ranker-only negatives; disabled for runtime")
     p.add_argument("--regression-samples-per-image", type=int, default=8, help="Jittered proposals per positive used to train box regression")
     p.add_argument("--no-box-regression", action="store_true", help="Disable box regression for an ablation run")
     p.add_argument("--ranking-candidates", type=int, default=100, help="SVM preselection count passed to the learned quality ranker")
     p.add_argument("--no-quality-ranking", action="store_true", help="Use the original highest-SVM-score selection for an ablation run")
-    p.add_argument("--stride", type=int, default=64, help="Sliding-window stride in resized pyramid images; use 32 for denser/slow inference")
+    p.add_argument("--stride", type=int, default=80, help="Sliding-window stride; 64 is denser/slower, 96 is faster/coarser")
     p.add_argument("--pyramid-scale", type=float, default=1.25, help="Image-pyramid scale factor")
     p.add_argument("--refinement", action="store_true", help="Run slower local HOG box refinement after ranking/regression")
     p.add_argument("--no-refinement", action="store_true", help="Compatibility flag; refinement is disabled by default")

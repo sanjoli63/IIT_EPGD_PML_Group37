@@ -33,18 +33,24 @@ def audit(submission: Path, sample: Path, test_dir: Path | None = None) -> int:
 
     numeric = [c for c in required[1:] if c in actual]
     if len(numeric) == 4:
-        values = actual[numeric].to_numpy(dtype=float)
+        coerced = actual[numeric].apply(pd.to_numeric, errors="coerce")
+        values = coerced.to_numpy(dtype=float)
         nan_rows = ~np.isfinite(values).all(axis=1)
         if nan_rows.any():
             errors.append(f"NaN/inf rows: {int(nan_rows.sum())}")
         finite = np.isfinite(values).all(axis=1)
-        valid = actual.loc[finite, numeric]
+        valid = coerced.loc[finite]
         invalid = (valid["x"] < 0) | (valid["y"] < 0) | (valid["w"] <= 0) | (valid["h"] <= 0) | (valid["x"] + valid["w"] > 1.000001) | (valid["y"] + valid["h"] > 1.000001)
         if invalid.any():
             errors.append(f"invalid/out-of-range boxes: {int(invalid.sum())}")
         zero_area = (valid["w"] <= 0) | (valid["h"] <= 0)
         if zero_area.any():
             errors.append(f"zero-area boxes: {int(zero_area.sum())}")
+            if "id" in actual:
+                print("Zero-area IDs:", actual.loc[valid.index[zero_area], "id"].astype(str).tolist()[:20])
+        if len(valid):
+            areas = valid["w"] * valid["h"]
+            print("Normalized box-area quantiles:", areas.quantile([0, .1, .5, .9, 1]).round(6).to_dict())
         # Coordinates consistently bounded by 0..1 are expected normalized xywh.
         if len(valid) and (valid["x"].max() > 1 or valid["y"].max() > 1 or valid["w"].max() > 1 or valid["h"].max() > 1):
             errors.append("coordinates appear not normalized to [0, 1]")
