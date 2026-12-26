@@ -19,7 +19,10 @@ class NotebookDetectorTests(unittest.TestCase):
             "np": np, "cv2": cv2, "hog": hog,
             "local_binary_pattern": local_binary_pattern,
         }
-        exec("".join(notebook["cells"][2]["source"]), cls.namespace)
+        detector_cell = next(cell for cell in notebook["cells"]
+                             if cell["cell_type"] == "code"
+                             and "def feature(crop, mode='hog')" in "".join(cell["source"]))
+        exec("".join(detector_cell["source"]), cls.namespace)
 
     def test_notebook_features_match_shared_detector(self):
         image = np.random.default_rng(42).integers(0, 256, (50, 70, 3), dtype=np.uint8)

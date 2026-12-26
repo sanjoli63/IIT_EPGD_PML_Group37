@@ -243,13 +243,17 @@ The notebook finds uniquely named model and sample-submission files under
 configuration cell. For local use, set these paths explicitly. Do not upload
 credentials or private data. Only load trusted joblib models.
 
-Run the notebook with `CHUNK_INDEX` set to 0, then 1, and so on. With 9,000
-test images and `CHUNK_SIZE = 1000`, use indices 0 through 8. Keep the same
-models, image filenames, notebook code, dependency versions, chunk size and
-settings for every chunk.
-The notebook resumes an interrupted chunk automatically. Once all chunks
-complete, uncomment and run the merge cell; it checks every test ID and
-orders the submission like the sample submission.
+In a fresh Kaggle session, select **Run All**. The notebook processes every
+chunk and automatically validates and writes `submission.csv` after all
+images finish. It checks for scikit-learn 1.7.2 and installs that version
+before importing it if necessary. Installation requires Kaggle internet
+access unless the version is already present. If an incompatible version has
+already been imported, start a fresh session before running the notebook.
+The installed version is printed; incompatible model-version warnings are
+treated as errors. The new default output folder is
+`/kaggle/working/track_a_chunks_sklearn172_auto`, separate from earlier runs.
+Keep the same models, image filenames, notebook code, dependency versions,
+chunk size and settings when resuming.
 
 The notebook uses the documented person-disjoint HOG SVM, the hard-negative
 classifier, and the box regressor with the evaluated top 100 candidates.
