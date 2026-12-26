@@ -1,0 +1,9 @@
+{
+  "images": 500,
+  "mean_iou": 0.08253411593887629,
+  "iou_ge_50": 0.056,
+  "iou_ge_75": 0.014,
+  "mean_candidate_iou": 0.6106351958455081,
+  "candidate_recall_50": 0.83,
+  "candidate_recall_75": 0.118
+}

@@ -1,0 +1,11 @@
+{
+  "seed": 42,
+  "training_images": 300,
+  "samples": 2629,
+  "candidate_iou_range": [
+    0.3,
+    0.8
+  ],
+  "baseline_sha256": "59de279eaccd8992b01f5a5e8fdd99c0d39382fe278c78c0525152c198861ab4",
+  "annotation_sha256": "efe3092595aac7e6429d57a18d5bf91424e6c416d9531b17ede4c46ddc8bcd0a"
+}

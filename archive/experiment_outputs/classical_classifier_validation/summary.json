@@ -1,0 +1,49 @@
+{
+  "metrics": {
+    "coarse_to_fine": {
+      "images": 500,
+      "mean_iou": 0.08116559028399035,
+      "iou_ge_50": 0.06,
+      "iou_ge_75": 0.018,
+      "mean_oracle_iou": 0.6197091799252692,
+      "candidate_recall_50": 0.832,
+      "candidate_recall_75": 0.148
+    },
+    "hard_negative_classifier_top_k": {
+      "images": 500,
+      "mean_iou": 0.11511046424098652,
+      "iou_ge_50": 0.068,
+      "iou_ge_75": 0.01,
+      "mean_oracle_iou": 0.5236827639034013,
+      "candidate_recall_50": 0.592,
+      "candidate_recall_75": 0.068
+    },
+    "hard_negative_regressed": {
+      "images": 500,
+      "mean_iou": 0.11786370648922022,
+      "iou_ge_50": 0.088,
+      "iou_ge_75": 0.004,
+      "mean_oracle_iou": 0.5236827639034013,
+      "candidate_recall_50": 0.592,
+      "candidate_recall_75": 0.068
+    },
+    "svm": {
+      "images": 500,
+      "mean_iou": 0.08253411593887629,
+      "iou_ge_50": 0.056,
+      "iou_ge_75": 0.014,
+      "mean_oracle_iou": 0.6106351958455081,
+      "candidate_recall_50": 0.83,
+      "candidate_recall_75": 0.118
+    },
+    "svm_regressed": {
+      "images": 500,
+      "mean_iou": 0.08419541694410147,
+      "iou_ge_50": 0.066,
+      "iou_ge_75": 0.012,
+      "mean_oracle_iou": 0.6106351958455081,
+      "candidate_recall_50": 0.83,
+      "candidate_recall_75": 0.118
+    }
+  }
+}

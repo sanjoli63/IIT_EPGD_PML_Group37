@@ -382,6 +382,79 @@ def refine_box(model: LinearSVC, image: np.ndarray, box: tuple[int, int, int, in
     return best_box
 
 
+def svm_candidates(image: np.ndarray, model: Any, stride: int = 80, pyramid: float = 1.25):
+    height, width = image.shape[:2]
+    all_boxes, all_scores = [], []
+    scale = 1.0
+    while True:
+        resized = image if scale == 1 else cv2.resize(
+            image, None, fx=1 / scale, fy=1 / scale, interpolation=cv2.INTER_AREA)
+        h, w = resized.shape[:2]
+        if min(h, w) < min(min(shape) for shape in DETECTION_SHAPES):
+            break
+        boxes, vectors = [], []
+        for bw, bh in DETECTION_SHAPES:
+            for y in range(0, h - bh + 1, stride):
+                for x in range(0, w - bw + 1, stride):
+                    boxes.append((int(x * width / w), int(y * height / h),
+                                  int((x + bw) * width / w), int((y + bh) * height / h)))
+                    vectors.append(feature(resized[y:y + bh, x:x + bw], "hog"))
+        if boxes:
+            all_boxes.extend(boxes)
+            all_scores.extend(model.decision_function(np.asarray(vectors)))
+        scale *= pyramid
+    if not all_boxes:
+        raise ValueError("Image is too small to produce candidate boxes")
+    return np.asarray(all_boxes, dtype=np.int32), np.asarray(all_scores)
+
+
+def classifier_feature(crop: np.ndarray) -> np.ndarray:
+    rich = feature(crop, "rich")
+    gray = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (64, 64))
+    edges = cv2.Canny(gray, 50, 150)
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        shape = [0., 0., 0.]
+    else:
+        largest = max(contours, key=cv2.contourArea)
+        area = cv2.contourArea(largest)
+        perimeter = cv2.arcLength(largest, True)
+        hull = cv2.contourArea(cv2.convexHull(largest))
+        shape = [area / 4096, area / hull if hull else 0.,
+                 4 * np.pi * area / (perimeter * perimeter) if perimeter else 0.]
+    return np.concatenate((rich, shape))
+
+
+def apply_delta(box, delta, image_shape):
+    h, w = image_shape[:2]
+    x1, y1, x2, y2 = map(float, box)
+    bw, bh = x2 - x1, y2 - y1
+    dx, dy = np.clip(delta[:2], -.6, .6)
+    dw, dh = np.clip(delta[2:], -.7, .7)
+    cx, cy = (x1 + x2) / 2 + dx * bw, (y1 + y2) / 2 + dy * bh
+    nw, nh = bw * np.exp(dw), bh * np.exp(dh)
+    result = (max(0, min(w - 1, int(cx - nw / 2))),
+              max(0, min(h - 1, int(cy - nh / 2))),
+              max(1, min(w, int(cx + nw / 2))),
+              max(1, min(h, int(cy + nh / 2))))
+    if result[2] <= result[0] or result[3] <= result[1]:
+        raise ValueError(f"Regression produced invalid box: {result}")
+    return result
+
+
+def detect_classical(image: np.ndarray, svm: Any, classifier: Any, regressor: Any,
+                     stride: int = 80, pyramid: float = 1.25, top_k: int = 100):
+    if stride < 1 or not np.isfinite(pyramid) or pyramid <= 1 or top_k < 1:
+        raise ValueError("Stride and top_k must be positive and pyramid must be greater than 1")
+    boxes, scores = svm_candidates(image, svm, stride, pyramid)
+    top = np.argsort(scores, kind="stable")[-top_k:]
+    vectors = np.asarray([classifier_feature(image[y1:y2, x1:x2])
+                          for x1, y1, x2, y2 in boxes[top]])
+    selected = int(np.argmax(classifier.decision_function(vectors)))
+    delta = regressor.predict(vectors[selected:selected + 1])[0]
+    return apply_delta(boxes[top[selected]], delta, image.shape)
+
+
 def regress_candidates(regressor: Any, image: np.ndarray, detections: list[tuple[tuple[int,int,int,int],float]], feature_mode: str, top_k: int = 20):
     if regressor is None or not detections:
         return detections
@@ -418,6 +491,8 @@ def detect(
     detections = []
     fallback_detection = None
     candidate_pool: list[tuple[tuple[int, int, int, int], float]] = []
+    direct_svm = (proposal_method == "none" and regressor is None
+                  and (not use_quality_ranking or quality_regressor is None))
     scale = 1.0
     while include_sliding:
         resized = cv2.resize(image, None, fx=1 / scale, fy=1 / scale, interpolation=cv2.INTER_AREA) if scale != 1 else image
@@ -432,6 +507,8 @@ def detect(
                 for x in range(0, w - box_width + 1, stride):
                     boxes.append((x, y, x + box_width, y + box_height))
                     batch.append(feature(resized[y:y + box_height, x:x + box_width], feature_mode))
+        if not batch:
+            break
         scores = model.decision_function(np.asarray(batch))
         scale_x = image.shape[1] / w
         scale_y = image.shape[0] / h
@@ -441,6 +518,9 @@ def detect(
                      int(best_local[2]*scale_x), int(best_local[3]*scale_y))
         if fallback_detection is None or float(scores[best_index]) > fallback_detection[1]:
             fallback_detection = (candidate, float(scores[best_index]))
+        if direct_svm:
+            scale *= pyramid_scale
+            continue
         top_indices = np.argsort(scores)[-max(1, ranking_candidates):]
         for index in top_indices:
             box = boxes[int(index)]
@@ -450,6 +530,11 @@ def detect(
             if score > 0:
                 detections.append(((int(box[0] * scale_x), int(box[1] * scale_y), int(box[2] * scale_x), int(box[3] * scale_y)), float(score)))
         scale *= pyramid_scale
+    if direct_svm:
+        if fallback_detection is None:
+            return None
+        box = fallback_detection[0]
+        return refine_box(model, image, box, feature_mode) if refine else box
     if proposal_method != "none":
         colour = colour_proposals(model, image, proposal_method, use_morphology, feature_mode)
         detections.extend(colour)

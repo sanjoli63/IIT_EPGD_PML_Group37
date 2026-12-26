@@ -1,0 +1,48 @@
+{
+  "metrics": {
+    "combined": {
+      "images": 2,
+      "mean_iou": 0.0796230538104343,
+      "iou_ge_0_50": 0.0,
+      "iou_ge_0_75": 0.0,
+      "candidate_recall_0_50": 0.5,
+      "candidate_recall_0_75": 0.0,
+      "no_annotated_hand_overlap": 0.5,
+      "iou_below_0_10": 0.5
+    },
+    "quality": {
+      "images": 2,
+      "mean_iou": 0.010755148741418764,
+      "iou_ge_0_50": 0.0,
+      "iou_ge_0_75": 0.0,
+      "candidate_recall_0_50": 0.5,
+      "candidate_recall_0_75": 0.0,
+      "no_annotated_hand_overlap": 0.5,
+      "iou_below_0_10": 1.0
+    },
+    "svm": {
+      "images": 2,
+      "mean_iou": 0.15934293709192662,
+      "iou_ge_0_50": 0.0,
+      "iou_ge_0_75": 0.0,
+      "candidate_recall_0_50": 0.5,
+      "candidate_recall_0_75": 0.0,
+      "no_annotated_hand_overlap": 0.5,
+      "iou_below_0_10": 0.5
+    }
+  },
+  "sample_counts": {
+    "hard_negative": 100,
+    "medium": 40,
+    "high": 16
+  },
+  "winner": "svm",
+  "ranker_retained": false,
+  "model_sha256": "7e291652cf87c84ff9f0f00d7b4b27fa2103c1b28421cd94aed8000744cd43e8",
+  "training_images": 5,
+  "validation_images": 2,
+  "heldout_people": 3422,
+  "svm_person_provenance": "not recorded; original validation split assumed",
+  "face_background_frequency": "unavailable: face/background labels are not provided",
+  "selection_caveat": "The reported validation set is also used to choose the winner; confirm the selected method on additional held-out people."
+}

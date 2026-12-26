@@ -1,0 +1,12 @@
+{
+  "seed": 42,
+  "C": 0.01,
+  "features": "rich plus contour shape",
+  "training_images": 1000,
+  "hard_negative_images": 100,
+  "hard_negatives": 500,
+  "random_negatives_per_image": 3,
+  "annotation_sha256": "efe3092595aac7e6429d57a18d5bf91424e6c416d9531b17ede4c46ddc8bcd0a",
+  "baseline_sha256": "59de279eaccd8992b01f5a5e8fdd99c0d39382fe278c78c0525152c198861ab4",
+  "validation_csv_sha256": "98ae3e9842f83dc845189485017dae9e1e8155e9d45a845ceb5f48d379a7513b"
+}

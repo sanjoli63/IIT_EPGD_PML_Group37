@@ -1,0 +1,54 @@
+{
+  "images": 5,
+  "mean_load_seconds": 0.02460882000159472,
+  "median_load_seconds": 0.021951699978671968,
+  "mean_candidate_seconds": 16.527572640008295,
+  "median_candidate_seconds": 15.946912699961103,
+  "mean_total_seconds": 16.552181460009887,
+  "p95_total_seconds": 16.23754360008752,
+  "mean_candidate_count": 1413.6,
+  "peak_rss_mb": 147.26953125,
+  "python_peak_traced_mb": 30.28413486480713,
+  "timings": [
+    {
+      "image": "3adb6873-9e43-4304-80e9-25df044dabd6",
+      "load_seconds": 0.03546060004737228,
+      "candidate_seconds": 16.202083000040147,
+      "total_seconds": 16.23754360008752,
+      "candidate_count": 1315,
+      "rss_mb": 147.26953125
+    },
+    {
+      "image": "92b58763-3a42-435d-ab86-bc0fa7c50d2b",
+      "load_seconds": 0.025663500011432916,
+      "candidate_seconds": 14.748740100010764,
+      "total_seconds": 14.774403600022197,
+      "candidate_count": 1315,
+      "rss_mb": 147.140625
+    },
+    {
+      "image": "e3646b0a-19ec-40cd-9eb0-d2d13cf2a314",
+      "load_seconds": 0.018668699951376766,
+      "candidate_seconds": 15.438077000027988,
+      "total_seconds": 15.456745699979365,
+      "candidate_count": 1315,
+      "rss_mb": 147.25
+    },
+    {
+      "image": "e6a7960f-b088-4a49-a5d5-d5f965645473",
+      "load_seconds": 0.02129960001911968,
+      "candidate_seconds": 15.946912699961103,
+      "total_seconds": 15.968212299980223,
+      "candidate_count": 1315,
+      "rss_mb": 133.8671875
+    },
+    {
+      "image": "9fe2f94a-3114-4a3c-b64d-7ac220fd5571",
+      "load_seconds": 0.021951699978671968,
+      "candidate_seconds": 20.302050400001463,
+      "total_seconds": 20.324002099980135,
+      "candidate_count": 1808,
+      "rss_mb": 78.34375
+    }
+  ]
+}

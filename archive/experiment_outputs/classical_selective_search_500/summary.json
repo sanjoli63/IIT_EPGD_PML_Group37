@@ -1,0 +1,11 @@
+{
+  "metrics": {
+    "selective_search_fast": {
+      "images": 500,
+      "mean_best_iou": 0.7354326832712039,
+      "recall_50": 0.918,
+      "recall_75": 0.53,
+      "mean_candidates": 1864.71
+    }
+  }
+}

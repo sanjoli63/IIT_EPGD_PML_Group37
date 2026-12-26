@@ -1,0 +1,44 @@
+{
+  "metrics": {
+    "colour_contours": {
+      "images": 500,
+      "mean_best_iou": 0.08861195743591349,
+      "recall_0_50": 0.044,
+      "recall_0_75": 0.016,
+      "mean_candidates": 7.35
+    },
+    "dense_multi_scale_aspect": {
+      "images": 500,
+      "mean_best_iou": 0.7144453045022827,
+      "recall_0_50": 0.966,
+      "recall_0_75": 0.412,
+      "mean_candidates": 4976.34
+    },
+    "edge_contours": {
+      "images": 500,
+      "mean_best_iou": 0.19643392517102454,
+      "recall_0_50": 0.064,
+      "recall_0_75": 0.01,
+      "mean_candidates": 23.17
+    },
+    "multi_scale_aspect": {
+      "images": 500,
+      "mean_best_iou": 0.6106351958455081,
+      "recall_0_50": 0.83,
+      "recall_0_75": 0.118,
+      "mean_candidates": 1396.902
+    },
+    "multi_scale_square": {
+      "images": 500,
+      "mean_best_iou": 0.5651309645566374,
+      "recall_0_50": 0.736,
+      "recall_0_75": 0.068,
+      "mean_candidates": 626.578
+    }
+  },
+  "validation_images": 500,
+  "split_seed": 42,
+  "selective_search": "unavailable: OpenCV ximgproc not installed",
+  "coarse_to_fine": "not evaluated; requires detector-scored seeds",
+  "interpretation": "Best candidate IoU is an oracle upper bound, not a detection score."
+}

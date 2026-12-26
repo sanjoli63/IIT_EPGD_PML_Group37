@@ -1,0 +1,13 @@
+{
+  "seed": 42,
+  "validation_person_fraction": 0.2,
+  "training_images": 1000,
+  "negatives_per_image": 3,
+  "feature_mode": "hog",
+  "C": 0.01,
+  "class_weight": "balanced",
+  "classifier": "StandardScaler + LinearSVC",
+  "max_iter": 5000,
+  "annotation_sha256": "efe3092595aac7e6429d57a18d5bf91424e6c416d9531b17ede4c46ddc8bcd0a",
+  "validation_csv_sha256": "98ae3e9842f83dc845189485017dae9e1e8155e9d45a845ceb5f48d379a7513b"
+}

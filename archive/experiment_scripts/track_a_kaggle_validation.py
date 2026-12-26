@@ -1,3 +1,4 @@
+# Archived experimental notebook; the supported inference notebook is at the repository root.
 # %% [markdown]
 # # Track A — Person-independent validation
 
